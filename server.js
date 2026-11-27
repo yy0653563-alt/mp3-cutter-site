@@ -44,14 +44,17 @@ const PAGE = `<!DOCTYPE html>
   a.dl { display:none; margin-top:14px; text-align:center; padding:14px; border-radius:12px; background:#1f9d63; color:#fff; font-size:17px; font-weight:700; text-decoration:none; }
   .hint { color:#8fa2c4; font-size:13px; line-height:1.7; margin-top:10px; }
   #timeline { display:none; margin-top:16px; }
-  .track { position:relative; height:64px; border-radius:12px; background:#16233f; border:1px solid #2a3a5c; overflow:hidden; touch-action:none; }
-  .sel { position:absolute; top:0; bottom:0; background:rgba(47,124,246,.45); }
+  .wavewrap { position:relative; height:180px; border-radius:12px; background:#0d1526; overflow:hidden; touch-action:none; }
+  canvas#wave { position:absolute; inset:0; width:100%; height:100%; }
   .playhead { position:absolute; top:0; bottom:0; width:2px; background:#fff; }
-  .handle { position:absolute; top:0; bottom:0; width:30px; margin-left:-15px; cursor:ew-resize; touch-action:none; }
-  .handle::after { content:''; position:absolute; top:8px; bottom:8px; left:12px; width:6px; border-radius:3px; background:#2f7cf6; }
-  .handle.end::after { background:#f67c2f; }
-  .times { display:flex; justify-content:space-between; margin-top:8px; font-size:15px; color:#cfe0ff; }
-  .times b { color:#fff; }
+  .handle { position:absolute; top:0; bottom:0; width:16px; margin-left:-8px; background:#7ef0c9; border-radius:5px; cursor:ew-resize; touch-action:none; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; }
+  .handle i { width:4px; height:4px; border-radius:50%; background:#0b3d2a; display:block; }
+  .times { position:relative; height:24px; margin-top:6px; font-size:14px; color:#9fb4d8; }
+  .times span { position:absolute; transform:translateX(-50%); white-space:nowrap; }
+  .seldur { text-align:center; color:#9fb4d8; font-size:15px; margin-top:2px; }
+  .controls { display:flex; align-items:center; justify-content:center; gap:34px; margin-top:14px; }
+  .controls button { width:auto; margin:0; background:none; font-size:30px; padding:6px 10px; }
+  .controls button.main { font-size:44px; }
 </style>
 </head>
 <body>
@@ -64,18 +67,20 @@ const PAGE = `<!DOCTYPE html>
   <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية لتحديد المقطع</button>
   <audio id="player" preload="metadata" style="display:none"></audio>
   <div id="timeline">
-    <div class="track" id="track">
-      <div class="sel" id="sel"></div>
+    <div class="wavewrap" id="track">
+      <canvas id="wave"></canvas>
       <div class="playhead" id="playhead"></div>
-      <div class="handle" id="hStart"></div>
-      <div class="handle end" id="hEnd"></div>
+      <div class="handle" id="hStart"><i></i><i></i><i></i></div>
+      <div class="handle" id="hEnd"><i></i><i></i><i></i></div>
     </div>
-    <div class="times"><span>البداية <b id="tStart">0:00</b></span><span>النهاية <b id="tEnd">0:00</b></span></div>
-    <div class="btns">
-      <button class="ghost" id="playSel" type="button">▶️ سماع المقطع</button>
-      <button class="ghost" id="pauseBtn" type="button">⏸️ إيقاف</button>
+    <div class="seldur" id="selDur">00:00.0</div>
+    <div class="times"><span id="tStart">00:00.0</span><span id="tEnd">00:00.0</span></div>
+    <div class="controls">
+      <button id="back10" type="button" title="رجوع 10 ثوانٍ">⏪</button>
+      <button id="playSel" class="main" type="button" title="تشغيل">▶️</button>
+      <button id="fwd10" type="button" title="تقديم 10 ثوانٍ">⏩</button>
     </div>
-    <p class="hint">حرّك الحاجز الأزرق للبداية والبرتقالي للنهاية، واسمع المقطع حتى تعيّنه كما تريد.</p>
+    <p class="hint">حرّك الحاجزين على الموجة، واسمع المقطع حتى تعيّنه كما تريد، ثم اضغط احفظ.</p>
   </div>
 
   <label>حجم الملف</label>
@@ -86,7 +91,7 @@ const PAGE = `<!DOCTYPE html>
     <option value="128">أوضح 128</option>
   </select>
 
-  <button id="cutBtn" type="button">قصّ وتنزيل المقطع</button>
+  <button id="cutBtn" type="button">احفظ</button>
   <div id="status"></div>
   <audio id="resultPlayer" controls style="display:none"></audio>
   <a class="dl" id="dl" download="clip.mp3">⬇️ تنزيل المقطع</a>
@@ -95,16 +100,35 @@ const PAGE = `<!DOCTYPE html>
 <script>
 const $ = id => document.getElementById(id);
 function fmt(t){ if(!isFinite(t)) return '0:00'; t=Math.max(0,Math.floor(t)); const m=Math.floor(t/60), s=t%60; return m+':'+String(s).padStart(2,'0'); }
-let dur = 0, startSec = 0, endSec = 0, playingSel = false;
-const player = $('player'), track = $('track');
+let dur = 0, startSec = 0, endSec = 0, playingSel = false, peaks = [];
+const player = $('player'), track = $('track'), wave = $('wave');
+function fmtT(t){ if(!isFinite(t)) return '00:00.0'; t=Math.max(0,t); const m=Math.floor(t/60), s=t-m*60; return String(m).padStart(2,'0')+':'+s.toFixed(1).padStart(4,'0'); }
 function pct(t){ return dur ? (t / dur * 100) : 0; }
+function drawWave(){
+  const dpr = window.devicePixelRatio || 1;
+  const w = track.clientWidth, h = track.clientHeight;
+  wave.width = w * dpr; wave.height = h * dpr;
+  const ctx = wave.getContext('2d'); ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+  if (!peaks.length) return;
+  const mid = h / 2;
+  for (let x = 0; x < w; x++) {
+    const t = dur * x / w;
+    const idx = Math.min(peaks.length - 1, Math.floor(x / w * peaks.length));
+    const amp = Math.max(0.02, peaks[idx]) * (mid - 4);
+    ctx.fillStyle = (t >= startSec && t <= endSec) ? '#2ee66b' : '#14532d';
+    ctx.fillRect(x, mid - amp, 1, amp * 2);
+  }
+}
 function draw(){
-  $('sel').style.left = pct(startSec) + '%';
-  $('sel').style.width = (pct(endSec) - pct(startSec)) + '%';
   $('hStart').style.left = pct(startSec) + '%';
   $('hEnd').style.left = pct(endSec) + '%';
-  $('tStart').textContent = fmt(startSec);
-  $('tEnd').textContent = fmt(endSec);
+  $('tStart').style.left = pct(startSec) + '%';
+  $('tEnd').style.left = pct(endSec) + '%';
+  $('tStart').textContent = fmtT(startSec);
+  $('tEnd').textContent = fmtT(endSec);
+  $('selDur').textContent = fmtT(endSec - startSec);
+  drawWave();
 }
 function posToTime(clientX){
   const r = track.getBoundingClientRect();
@@ -128,32 +152,40 @@ function dragHandle(el, isStart){
 dragHandle($('hStart'), true);
 dragHandle($('hEnd'), false);
 track.addEventListener('pointerdown', e => {
-  if (e.target === $('hStart') || e.target === $('hEnd')) return;
+  if (e.target === $('hStart') || e.target === $('hEnd') || e.target.closest('.handle')) return;
   player.currentTime = posToTime(e.clientX);
-});
-player.addEventListener('loadedmetadata', () => {
-  dur = player.duration || 0;
-  startSec = 0; endSec = Math.min(30, dur);
-  $('timeline').style.display = 'block';
-  draw();
-  $('status').textContent = 'حرّك الحاجزين واسمع المقطع، ثم اضغط قصّ وتنزيل.';
 });
 player.addEventListener('timeupdate', () => {
   $('playhead').style.left = pct(player.currentTime) + '%';
-  if (playingSel && player.currentTime >= endSec) { player.pause(); playingSel = false; }
+  if (playingSel && player.currentTime >= endSec) { player.pause(); playingSel = false; $('playSel').textContent = '▶️'; }
 });
-$('playSel').onclick = () => { player.currentTime = startSec; playingSel = true; player.play().catch(()=>{}); };
-$('pauseBtn').onclick = () => { player.pause(); playingSel = false; };
+player.addEventListener('pause', () => { $('playSel').textContent = '▶️'; });
+player.addEventListener('play', () => { $('playSel').textContent = '⏸️'; });
+$('playSel').onclick = () => {
+  if (!player.paused) { player.pause(); playingSel = false; return; }
+  if (player.currentTime < startSec || player.currentTime >= endSec) player.currentTime = startSec;
+  playingSel = true; player.play().catch(()=>{});
+};
+$('back10').onclick = () => { player.currentTime = Math.max(0, player.currentTime - 10); };
+$('fwd10').onclick = () => { player.currentTime = Math.min(dur, player.currentTime + 10); };
+window.addEventListener('resize', drawWave);
 $('previewBtn').onclick = async () => {
   const u = $('url').value.trim();
   if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
-  $('status').className=''; $('status').textContent='جارٍ جلب الأغنية…';
+  $('status').className=''; $('status').textContent='جارٍ جلب الأغنية ورسم الموجة…';
   try {
     const r = await fetch('/api/resolve?url=' + encodeURIComponent(u));
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || 'تعذّر جلب الأغنية.');
     player.src = j.audioUrl;
-    player.load();
+    const wr = await fetch('/api/waveform?url=' + encodeURIComponent(u));
+    const wj = await wr.json();
+    if(!wr.ok) throw new Error(wj.error || 'تعذّر رسم الموجة.');
+    peaks = wj.peaks || []; dur = wj.duration || 0;
+    startSec = 0; endSec = Math.min(30, dur);
+    $('timeline').style.display = 'block';
+    draw();
+    $('status').textContent = 'حرّك الحاجزين على الموجة واسمع المقطع، ثم اضغط احفظ.';
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
 $('cutBtn').onclick = async () => {
@@ -299,6 +331,34 @@ function runFfmpeg(input, output, start, duration, bitrate) {
   });
 }
 
+function computeWaveform(input) {
+  return new Promise((resolve, reject) => {
+    const args = ['-hide_banner', '-loglevel', 'error', '-i', input, '-ac', '1', '-ar', '8000', '-f', 'f32le', '-'];
+    const p = spawn(FFMPEG, args);
+    const peaks = [];
+    let cur = 0, count = 0, total = 0, carry = Buffer.alloc(0);
+    const per = 400;
+    p.stdout.on('data', chunk => {
+      const buf = Buffer.concat([carry, chunk]);
+      const usable = buf.length - (buf.length % 4);
+      carry = buf.slice(usable);
+      for (let i = 0; i < usable; i += 4) {
+        const v = Math.abs(buf.readFloatLE(i));
+        if (v > cur) cur = v;
+        count++; total++;
+        if (count >= per) { peaks.push(Math.round(Math.min(1, cur) * 1000) / 1000); cur = 0; count = 0; }
+      }
+      if (total > 8000 * 1800) { p.kill(); reject(new Error('الأغنية طويلة جدًا.')); }
+    });
+    p.on('error', () => reject(new Error('أداة الموجة غير متاحة حاليًا.')));
+    p.on('close', code => {
+      if (count > 0) peaks.push(Math.round(Math.min(1, cur) * 1000) / 1000);
+      if (code === 0 && peaks.length) resolve({ peaks, duration: total / 8000 });
+      else reject(new Error('تعذّر قراءة هذا الملف الصوتي.'));
+    });
+  });
+}
+
 function sendJSON(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
@@ -321,6 +381,19 @@ const server = http.createServer(async (req, res) => {
         const audio = await resolveAudioURL(target.trim());
         sendJSON(res, 200, { audioUrl: audio.href });
       } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الرابط.' }); }
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/api/waveform') {
+      const target = u.searchParams.get('url') || '';
+      if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
+      const id = crypto.randomBytes(8).toString('hex');
+      const input = path.join(os.tmpdir(), 'mp3wave-' + id + '.bin');
+      try {
+        await downloadAudio(target.trim(), input);
+        const wave = await computeWaveform(input);
+        sendJSON(res, 200, wave);
+      } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر رسم الموجة.' }); }
+      try { fs.unlinkSync(input); } catch (e) {}
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/cut') {
