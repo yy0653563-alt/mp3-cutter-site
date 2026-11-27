@@ -367,6 +367,57 @@ function runFfmpeg(input, output, start, duration, bitrate) {
   });
 }
 
+function parseMp3Duration(buf, totalSize) {
+  let off = 0;
+  if (buf.length > 10 && buf.toString('latin1', 0, 3) === 'ID3') {
+    const size = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+    off = 10 + size;
+  }
+  const bitratesV1 = [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0];
+  const bitratesV2 = [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0];
+  const rates = { 3: [44100,48000,32000], 2: [22050,24000,16000], 0: [11025,12000,8000] };
+  for (let i = off; i + 4 < buf.length; i++) {
+    if (buf[i] !== 0xff || (buf[i+1] & 0xe0) !== 0xe0) continue;
+    const ver = (buf[i+1] >> 3) & 3, layer = (buf[i+1] >> 1) & 3;
+    if (ver === 1 || layer !== 1) continue;
+    const brIdx = (buf[i+2] >> 4) & 15, srIdx = (buf[i+2] >> 2) & 3;
+    if (brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
+    const sampleRate = rates[ver][srIdx];
+    const bitrate = (ver === 3 ? bitratesV1[brIdx] : bitratesV2[brIdx]) * 1000;
+    const mono = ((buf[i+3] >> 6) & 3) === 3;
+    const xingOff = i + 4 + (ver === 3 ? (mono ? 17 : 32) : (mono ? 9 : 17));
+    const tag = buf.toString('latin1', xingOff, xingOff + 4);
+    if ((tag === 'Xing' || tag === 'Info') && xingOff + 16 <= buf.length) {
+      const flags = buf.readUInt32BE(xingOff + 4);
+      if (flags & 1) {
+        const frames = buf.readUInt32BE(xingOff + 8);
+        const spf = ver === 3 ? 1152 : 576;
+        if (frames > 0) return frames * spf / sampleRate;
+      }
+    }
+    if (totalSize > 0 && bitrate > 0) return totalSize * 8 / bitrate;
+    return 0;
+  }
+  return 0;
+}
+
+async function probeDurationFast(audioUrl) {
+  try {
+    const res = await fetchOnce(audioUrl, { 'User-Agent': 'Mozilla/5.0', 'Range': 'bytes=0-262143', 'Accept': 'audio/*,*/*;q=0.8' });
+    if (res.statusCode !== 200 && res.statusCode !== 206) { res.resume(); return 0; }
+    let total = 0;
+    const cr = res.headers['content-range'];
+    if (cr) { const m = /\/(\d+)$/.exec(cr); if (m) total = Number(m[1]); }
+    if (!total && res.headers['content-length']) total = Number(res.headers['content-length']);
+    const chunks = []; let got = 0;
+    await new Promise(resolve => {
+      res.on('data', c => { chunks.push(c); got += c.length; if (got >= 262144) { res.destroy(); resolve(); } });
+      res.on('end', resolve); res.on('error', resolve); res.on('close', resolve);
+    });
+    return parseMp3Duration(Buffer.concat(chunks), total);
+  } catch (e) { return 0; }
+}
+
 function probeDuration(audioUrl) {
   return new Promise(resolve => {
     const p = spawn(FFMPEG, ['-hide_banner', '-i', audioUrl.href]);
@@ -431,7 +482,8 @@ const server = http.createServer(async (req, res) => {
       try {
         const audio = await resolveAudioURL(target.trim());
         await assertPublicURL(audio);
-        const duration = await probeDuration(audio);
+        let duration = await probeDurationFast(audio);
+        if (!duration) duration = await probeDuration(audio);
         sendJSON(res, 200, { audioUrl: audio.href, duration });
       } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الرابط.' }); }
       return;
