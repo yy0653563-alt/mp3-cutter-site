@@ -43,6 +43,15 @@ const PAGE = `<!DOCTYPE html>
   audio { width:100%; margin-top:12px; }
   a.dl { display:none; margin-top:14px; text-align:center; padding:14px; border-radius:12px; background:#1f9d63; color:#fff; font-size:17px; font-weight:700; text-decoration:none; }
   .hint { color:#8fa2c4; font-size:13px; line-height:1.7; margin-top:10px; }
+  #timeline { display:none; margin-top:16px; }
+  .track { position:relative; height:64px; border-radius:12px; background:#16233f; border:1px solid #2a3a5c; overflow:hidden; touch-action:none; }
+  .sel { position:absolute; top:0; bottom:0; background:rgba(47,124,246,.45); }
+  .playhead { position:absolute; top:0; bottom:0; width:2px; background:#fff; }
+  .handle { position:absolute; top:0; bottom:0; width:30px; margin-left:-15px; cursor:ew-resize; touch-action:none; }
+  .handle::after { content:''; position:absolute; top:8px; bottom:8px; left:12px; width:6px; border-radius:3px; background:#2f7cf6; }
+  .handle.end::after { background:#f67c2f; }
+  .times { display:flex; justify-content:space-between; margin-top:8px; font-size:15px; color:#cfe0ff; }
+  .times b { color:#fff; }
 </style>
 </head>
 <body>
@@ -52,22 +61,21 @@ const PAGE = `<!DOCTYPE html>
 
   <label>رابط MP3 المباشر</label>
   <input id="url" dir="ltr" type="url" inputmode="url" placeholder="https://example.com/song.mp3">
-  <button class="ghost" id="previewBtn" type="button">▶️ معاينة الرابط لتحديد المقطع</button>
-  <audio id="player" controls preload="none" style="display:none"></audio>
-  <div class="btns" id="markBtns" style="display:none">
-    <button class="ghost" id="markStart" type="button">تعيين البداية من هنا</button>
-    <button class="ghost" id="markEnd" type="button">تعيين النهاية من هنا</button>
-  </div>
-
-  <div class="row">
-    <div>
-      <label>البداية (دقيقة:ثانية)</label>
-      <input id="start" dir="ltr" type="text" inputmode="numeric" placeholder="0:00" value="0:00">
+  <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية لتحديد المقطع</button>
+  <audio id="player" preload="metadata" style="display:none"></audio>
+  <div id="timeline">
+    <div class="track" id="track">
+      <div class="sel" id="sel"></div>
+      <div class="playhead" id="playhead"></div>
+      <div class="handle" id="hStart"></div>
+      <div class="handle end" id="hEnd"></div>
     </div>
-    <div>
-      <label>النهاية (دقيقة:ثانية)</label>
-      <input id="end" dir="ltr" type="text" inputmode="numeric" placeholder="0:30" value="0:30">
+    <div class="times"><span>البداية <b id="tStart">0:00</b></span><span>النهاية <b id="tEnd">0:00</b></span></div>
+    <div class="btns">
+      <button class="ghost" id="playSel" type="button">▶️ سماع المقطع</button>
+      <button class="ghost" id="pauseBtn" type="button">⏸️ إيقاف</button>
     </div>
+    <p class="hint">حرّك الحاجز الأزرق للبداية والبرتقالي للنهاية، واسمع المقطع حتى تعيّنه كما تريد.</p>
   </div>
 
   <label>حجم الملف</label>
@@ -87,26 +95,74 @@ const PAGE = `<!DOCTYPE html>
 <script>
 const $ = id => document.getElementById(id);
 function fmt(t){ if(!isFinite(t)) return '0:00'; t=Math.max(0,Math.floor(t)); const m=Math.floor(t/60), s=t%60; return m+':'+String(s).padStart(2,'0'); }
+let dur = 0, startSec = 0, endSec = 0, playingSel = false;
+const player = $('player'), track = $('track');
+function pct(t){ return dur ? (t / dur * 100) : 0; }
+function draw(){
+  $('sel').style.left = pct(startSec) + '%';
+  $('sel').style.width = (pct(endSec) - pct(startSec)) + '%';
+  $('hStart').style.left = pct(startSec) + '%';
+  $('hEnd').style.left = pct(endSec) + '%';
+  $('tStart').textContent = fmt(startSec);
+  $('tEnd').textContent = fmt(endSec);
+}
+function posToTime(clientX){
+  const r = track.getBoundingClientRect();
+  const x = Math.min(Math.max(clientX - r.left, 0), r.width);
+  return dur * x / r.width;
+}
+function dragHandle(el, isStart){
+  el.addEventListener('pointerdown', e => {
+    e.preventDefault(); el.setPointerCapture(e.pointerId);
+    const move = ev => {
+      const t = posToTime(ev.clientX);
+      if (isStart) startSec = Math.min(t, endSec - 0.5); else endSec = Math.max(t, startSec + 0.5);
+      startSec = Math.max(0, startSec); endSec = Math.min(dur, endSec);
+      draw();
+    };
+    const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+  });
+}
+dragHandle($('hStart'), true);
+dragHandle($('hEnd'), false);
+track.addEventListener('pointerdown', e => {
+  if (e.target === $('hStart') || e.target === $('hEnd')) return;
+  player.currentTime = posToTime(e.clientX);
+});
+player.addEventListener('loadedmetadata', () => {
+  dur = player.duration || 0;
+  startSec = 0; endSec = Math.min(30, dur);
+  $('timeline').style.display = 'block';
+  draw();
+  $('status').textContent = 'حرّك الحاجزين واسمع المقطع، ثم اضغط قصّ وتنزيل.';
+});
+player.addEventListener('timeupdate', () => {
+  $('playhead').style.left = pct(player.currentTime) + '%';
+  if (playingSel && player.currentTime >= endSec) { player.pause(); playingSel = false; }
+});
+$('playSel').onclick = () => { player.currentTime = startSec; playingSel = true; player.play().catch(()=>{}); };
+$('pauseBtn').onclick = () => { player.pause(); playingSel = false; };
 $('previewBtn').onclick = async () => {
   const u = $('url').value.trim();
   if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
-  $('status').className=''; $('status').textContent='جارٍ تجهيز المعاينة…';
+  $('status').className=''; $('status').textContent='جارٍ جلب الأغنية…';
   try {
     const r = await fetch('/api/resolve?url=' + encodeURIComponent(u));
     const j = await r.json();
-    if(!r.ok) throw new Error(j.error || 'تعذّرت المعاينة.');
-    const p=$('player'); p.src=j.audioUrl; p.style.display='block'; $('markBtns').style.display='flex';
-    $('status').textContent='';
-    p.play().catch(()=>{});
-  } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّرت المعاينة.'; }
+    if(!r.ok) throw new Error(j.error || 'تعذّر جلب الأغنية.');
+    player.src = j.audioUrl;
+    player.load();
+  } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
-$('markStart').onclick = () => { $('start').value = fmt($('player').currentTime); };
-$('markEnd').onclick = () => { $('end').value = fmt($('player').currentTime); };
 $('cutBtn').onclick = async () => {
-  const st=$('status'); st.className=''; st.textContent='جارٍ جلب الملف وقصّه… قد يستغرق قليلًا.';
+  const st=$('status');
+  if(!dur){ st.className='err'; st.textContent='اضغط «جلب الأغنية» أولًا وحدّد المقطع بالحاجزين.'; return; }
+  st.className=''; st.textContent='جارٍ جلب الملف وقصّه… قد يستغرق قليلًا.';
   $('cutBtn').disabled=true; $('dl').style.display='none'; $('resultPlayer').style.display='none';
   try {
-    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), start:$('start').value.trim(), end:$('end').value.trim(), bitrate:Number($('bitrate').value) }) });
+    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), start:startSec, end:endSec, bitrate:Number($('bitrate').value) }) });
     if(!r.ok){ let m='فشل القص.'; try{ const j=await r.json(); if(j.error) m=j.error; }catch(e){} throw new Error(m); }
     const blob = await r.blob();
     const obj = URL.createObjectURL(blob);
@@ -253,7 +309,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
     if (req.method === 'GET' && u.pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(PAGE);
       return;
     }
