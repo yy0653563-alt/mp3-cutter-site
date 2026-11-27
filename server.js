@@ -110,8 +110,15 @@ function drawWave(){
   wave.width = w * dpr; wave.height = h * dpr;
   const ctx = wave.getContext('2d'); ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, w, h);
-  if (!peaks.length) return;
   const mid = h / 2;
+  if (!peaks.length) {
+    for (let x = 0; x < w; x += 3) {
+      const t = dur * x / w;
+      ctx.fillStyle = (t >= startSec && t <= endSec) ? '#2ee66b' : '#14532d';
+      ctx.fillRect(x, mid - 3, 2, 6);
+    }
+    return;
+  }
   for (let x = 0; x < w; x++) {
     const t = dur * x / w;
     const idx = Math.min(peaks.length - 1, Math.floor(x / w * peaks.length));
@@ -169,23 +176,26 @@ $('playSel').onclick = () => {
 $('back10').onclick = () => { player.currentTime = Math.max(0, player.currentTime - 10); };
 $('fwd10').onclick = () => { player.currentTime = Math.min(dur, player.currentTime + 10); };
 window.addEventListener('resize', drawWave);
+player.addEventListener('loadedmetadata', () => {
+  if (!dur) { dur = player.duration || 0; startSec = 0; endSec = Math.min(30, dur); }
+  $('timeline').style.display = 'block';
+  draw();
+  $('status').textContent = 'حرّك الحاجزين واسمع المقطع، ثم اضغط احفظ.';
+});
 $('previewBtn').onclick = async () => {
   const u = $('url').value.trim();
   if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
-  $('status').className=''; $('status').textContent='جارٍ جلب الأغنية ورسم الموجة…';
+  $('status').className=''; $('status').textContent='جارٍ جلب الأغنية…';
+  dur = 0; peaks = [];
   try {
     const r = await fetch('/api/resolve?url=' + encodeURIComponent(u));
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || 'تعذّر جلب الأغنية.');
     player.src = j.audioUrl;
-    const wr = await fetch('/api/waveform?url=' + encodeURIComponent(u));
-    const wj = await wr.json();
-    if(!wr.ok) throw new Error(wj.error || 'تعذّر رسم الموجة.');
-    peaks = wj.peaks || []; dur = wj.duration || 0;
-    startSec = 0; endSec = Math.min(30, dur);
-    $('timeline').style.display = 'block';
-    draw();
-    $('status').textContent = 'حرّك الحاجزين على الموجة واسمع المقطع، ثم اضغط احفظ.';
+    player.load();
+    fetch('/api/waveform?url=' + encodeURIComponent(u)).then(x => x.json()).then(wj => {
+      if (wj && wj.peaks) { peaks = wj.peaks; if (wj.duration) dur = wj.duration; draw(); }
+    }).catch(()=>{});
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
 $('cutBtn').onclick = async () => {
@@ -317,6 +327,26 @@ async function downloadAudio(urlStr, dest) {
   });
 }
 
+const cacheInFlight = new Map();
+async function getCachedAudio(urlStr) {
+  const audioUrl = await resolveAudioURL(urlStr);
+  const key = crypto.createHash('sha1').update(audioUrl.href).digest('hex');
+  const file = path.join(os.tmpdir(), 'mp3cache-' + key + '.bin');
+  try {
+    const st = fs.statSync(file);
+    if (Date.now() - st.mtimeMs < 30 * 60 * 1000 && st.size > 0) return file;
+  } catch (e) {}
+  if (cacheInFlight.has(key)) return cacheInFlight.get(key);
+  const job = (async () => {
+    const tmp = file + '.part';
+    await downloadAudio(audioUrl, tmp);
+    fs.renameSync(tmp, file);
+    return file;
+  })();
+  cacheInFlight.set(key, job);
+  try { return await job; } finally { cacheInFlight.delete(key); }
+}
+
 function runFfmpeg(input, output, start, duration, bitrate) {
   return new Promise((resolve, reject) => {
     const args = ['-hide_banner', '-loglevel', 'error', '-ss', String(start), '-t', String(duration), '-i', input, '-vn', '-codec:a', 'libmp3lame', '-b:a', bitrate + 'k', '-ar', '44100', '-f', 'mp3', '-y', output];
@@ -386,14 +416,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/waveform') {
       const target = u.searchParams.get('url') || '';
       if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
-      const id = crypto.randomBytes(8).toString('hex');
-      const input = path.join(os.tmpdir(), 'mp3wave-' + id + '.bin');
       try {
-        await downloadAudio(target.trim(), input);
+        const input = await getCachedAudio(target.trim());
         const wave = await computeWaveform(input);
         sendJSON(res, 200, wave);
       } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر رسم الموجة.' }); }
-      try { fs.unlinkSync(input); } catch (e) {}
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/cut') {
@@ -410,17 +437,15 @@ const server = http.createServer(async (req, res) => {
         const duration = end - start;
         if (duration > MAX_DURATION) { sendJSON(res, 400, { error: 'المقطع طويل جدًا. الحد الأقصى 10 دقائق.' }); return; }
         const id = crypto.randomBytes(8).toString('hex');
-        const input = path.join(os.tmpdir(), 'mp3cut-' + id + '.bin');
         const output = path.join(os.tmpdir(), 'mp3cut-' + id + '.mp3');
         try {
-          await downloadAudio(data.url.trim(), input);
+          const input = await getCachedAudio(data.url.trim());
           await runFfmpeg(input, output, start, duration, bitrate);
           const stat = fs.statSync(output);
           res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': stat.size, 'Content-Disposition': 'attachment; filename="clip.mp3"' });
           fs.createReadStream(output).pipe(res);
-          res.on('finish', () => { try { fs.unlinkSync(input); } catch (e) {} try { fs.unlinkSync(output); } catch (e) {} });
+          res.on('finish', () => { try { fs.unlinkSync(output); } catch (e) {} });
         } catch (e) {
-          try { fs.unlinkSync(input); } catch (x) {}
           try { fs.unlinkSync(output); } catch (x) {}
           sendJSON(res, 400, { error: e.message || 'حدث خطأ أثناء القص.' });
         }
