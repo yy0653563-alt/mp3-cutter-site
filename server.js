@@ -192,6 +192,12 @@ $('previewBtn').onclick = async () => {
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || 'تعذّر جلب الأغنية.');
     player.src = j.audioUrl;
+    if (j.duration > 0) {
+      dur = j.duration; startSec = 0; endSec = Math.min(30, dur);
+      $('timeline').style.display = 'block';
+      draw();
+      $('status').textContent = 'حرّك الحاجزين واسمع المقطع، ثم اضغط احفظ.';
+    }
     player.load();
     fetch('/api/waveform?url=' + encodeURIComponent(u)).then(x => x.json()).then(wj => {
       if (wj && wj.peaks) { peaks = wj.peaks; if (wj.duration) dur = wj.duration; draw(); }
@@ -361,6 +367,21 @@ function runFfmpeg(input, output, start, duration, bitrate) {
   });
 }
 
+function probeDuration(audioUrl) {
+  return new Promise(resolve => {
+    const p = spawn(FFMPEG, ['-hide_banner', '-i', audioUrl.href]);
+    let err = '';
+    const timer = setTimeout(() => { try { p.kill(); } catch (e) {} resolve(0); }, 25000);
+    p.stderr.on('data', d => { err += d.toString(); });
+    p.on('error', () => { clearTimeout(timer); resolve(0); });
+    p.on('close', () => {
+      clearTimeout(timer);
+      const m = err.match(/Duration: (\d+):(\d+):([\d.]+)/);
+      resolve(m ? (Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])) : 0);
+    });
+  });
+}
+
 function computeWaveform(input) {
   return new Promise((resolve, reject) => {
     const args = ['-hide_banner', '-loglevel', 'error', '-i', input, '-ac', '1', '-ar', '8000', '-f', 'f32le', '-'];
@@ -409,7 +430,9 @@ const server = http.createServer(async (req, res) => {
       if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
       try {
         const audio = await resolveAudioURL(target.trim());
-        sendJSON(res, 200, { audioUrl: audio.href });
+        await assertPublicURL(audio);
+        const duration = await probeDuration(audio);
+        sendJSON(res, 200, { audioUrl: audio.href, duration });
       } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الرابط.' }); }
       return;
     }
