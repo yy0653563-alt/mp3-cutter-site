@@ -1,0 +1,254 @@
+'use strict';
+const http = require('http');
+const https = require('https');
+const dns = require('dns').promises;
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { URL } = require('url');
+
+const PORT = process.env.PORT || 3000;
+const MAX_BYTES = 80 * 1024 * 1024;
+const MAX_DURATION = 600;
+const ALLOWED_BITRATES = new Set([48, 64, 96, 128]);
+let FFMPEG = 'ffmpeg';
+try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) { FFMPEG = 'ffmpeg'; }
+
+const PAGE = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>قصّ MP3</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; background:#0b1220; color:#f3f6fb; }
+  .wrap { max-width:640px; margin:0 auto; padding:20px 16px 40px; }
+  h1 { font-size:26px; margin:8px 0 4px; }
+  p.sub { color:#aebbd2; margin:0 0 18px; font-size:15px; line-height:1.6; }
+  label { display:block; font-size:14px; color:#c9d5ea; margin:14px 0 6px; }
+  input, select { width:100%; padding:12px; border-radius:10px; border:1px solid #2a3a5c; background:#121d33; color:#fff; font-size:16px; }
+  input[dir="ltr"] { text-align:left; }
+  .row { display:flex; gap:10px; }
+  .row > div { flex:1; }
+  button { width:100%; margin-top:18px; padding:14px; border:0; border-radius:12px; background:#2f7cf6; color:#fff; font-size:17px; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.55; }
+  button.ghost { background:#1a2947; font-size:14px; padding:10px; margin-top:8px; font-weight:600; }
+  .btns { display:flex; gap:8px; }
+  .btns button { flex:1; }
+  #status { margin-top:14px; font-size:15px; line-height:1.7; color:#cfe0ff; white-space:pre-wrap; }
+  #status.err { color:#ffb4b4; }
+  audio { width:100%; margin-top:12px; }
+  a.dl { display:none; margin-top:14px; text-align:center; padding:14px; border-radius:12px; background:#1f9d63; color:#fff; font-size:17px; font-weight:700; text-decoration:none; }
+  .hint { color:#8fa2c4; font-size:13px; line-height:1.7; margin-top:10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>✂️ قصّ MP3</h1>
+  <p class="sub">ضع رابط MP3 مباشرًا، حدّد المقطع، وسيصلك مضغوطًا بحجم صغير. بلا مفتاح وبلا تسجيل.</p>
+
+  <label>رابط MP3 المباشر</label>
+  <input id="url" dir="ltr" type="url" inputmode="url" placeholder="https://example.com/song.mp3">
+  <button class="ghost" id="previewBtn" type="button">▶️ معاينة الرابط لتحديد المقطع</button>
+  <audio id="player" controls preload="none" style="display:none"></audio>
+  <div class="btns" id="markBtns" style="display:none">
+    <button class="ghost" id="markStart" type="button">تعيين البداية من هنا</button>
+    <button class="ghost" id="markEnd" type="button">تعيين النهاية من هنا</button>
+  </div>
+
+  <div class="row">
+    <div>
+      <label>البداية (دقيقة:ثانية)</label>
+      <input id="start" dir="ltr" type="text" inputmode="numeric" placeholder="0:00" value="0:00">
+    </div>
+    <div>
+      <label>النهاية (دقيقة:ثانية)</label>
+      <input id="end" dir="ltr" type="text" inputmode="numeric" placeholder="0:30" value="0:30">
+    </div>
+  </div>
+
+  <label>حجم الملف</label>
+  <select id="bitrate">
+    <option value="48">الأصغر 48</option>
+    <option value="64" selected>صغير 64</option>
+    <option value="96">متوازن 96</option>
+    <option value="128">أوضح 128</option>
+  </select>
+
+  <button id="cutBtn" type="button">قصّ وتنزيل المقطع</button>
+  <div id="status"></div>
+  <audio id="resultPlayer" controls style="display:none"></audio>
+  <a class="dl" id="dl" download="clip.mp3">⬇️ تنزيل المقطع</a>
+  <p class="hint">الرابط يجب أن يكون رابط ملف صوتي مباشرًا، لا رابط صفحة أو يوتيوب. الموقع يجلب الملف ويقصّه، وأنت تنزّل المقطع فقط.</p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+function fmt(t){ if(!isFinite(t)) return '0:00'; t=Math.max(0,Math.floor(t)); const m=Math.floor(t/60), s=t%60; return m+':'+String(s).padStart(2,'0'); }
+$('previewBtn').onclick = () => {
+  const u = $('url').value.trim();
+  if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
+  const p=$('player'); p.src=u; p.style.display='block'; $('markBtns').style.display='flex';
+  p.play().catch(()=>{});
+};
+$('markStart').onclick = () => { $('start').value = fmt($('player').currentTime); };
+$('markEnd').onclick = () => { $('end').value = fmt($('player').currentTime); };
+$('cutBtn').onclick = async () => {
+  const st=$('status'); st.className=''; st.textContent='جارٍ جلب الملف وقصّه… قد يستغرق قليلًا.';
+  $('cutBtn').disabled=true; $('dl').style.display='none'; $('resultPlayer').style.display='none';
+  try {
+    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), start:$('start').value.trim(), end:$('end').value.trim(), bitrate:Number($('bitrate').value) }) });
+    if(!r.ok){ let m='فشل القص.'; try{ const j=await r.json(); if(j.error) m=j.error; }catch(e){} throw new Error(m); }
+    const blob = await r.blob();
+    const obj = URL.createObjectURL(blob);
+    const dl=$('dl'); dl.href=obj; dl.style.display='block';
+    const rp=$('resultPlayer'); rp.src=obj; rp.style.display='block';
+    st.textContent='تم القص. حجم المقطع: ' + (blob.size/1024).toFixed(0) + ' كيلوبايت.';
+  } catch(e){ st.className='err'; st.textContent=e.message || 'حدث خطأ.'; }
+  $('cutBtn').disabled=false;
+};
+</script>
+</body>
+</html>`;
+
+function parseTime(v) {
+  if (typeof v === 'number') return v;
+  const s = String(v || '').trim();
+  if (!s) return NaN;
+  if (/^\d+(\.\d+)?$/.test(s)) return Number(s);
+  const parts = s.split(':').map(x => Number(x));
+  if (parts.some(isNaN) || parts.length > 3) return NaN;
+  return parts.reduce((acc, x) => acc * 60 + x, 0);
+}
+
+function isPrivateIP(ip) {
+  if (!ip) return true;
+  ip = ip.toLowerCase();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip.includes(':')) {
+    return ip === '::1' || ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb') || ip.startsWith('fc') || ip.startsWith('fd') || ip === '::';
+  }
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4 || p.some(isNaN)) return true;
+  const [a, b] = p;
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+}
+
+async function assertPublicURL(u) {
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('الرابط يجب أن يبدأ بـ http أو https.');
+  const host = u.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('هذا الرابط غير مسموح.');
+  let addrs;
+  try { addrs = await dns.lookup(host, { all: true }); } catch (e) { throw new Error('تعذّر الوصول إلى مصدر الرابط.'); }
+  if (!addrs.length || addrs.some(a => isPrivateIP(a.address))) throw new Error('هذا الرابط غير مسموح.');
+}
+
+function fetchOnce(u, headers) {
+  return new Promise((resolve, reject) => {
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.get(u, { headers, timeout: 60000 }, res => resolve(res));
+    req.on('timeout', () => req.destroy(new Error('انتهت مهلة جلب الملف.')));
+    req.on('error', reject);
+  });
+}
+
+async function downloadAudio(urlStr, dest) {
+  let u = new URL(urlStr);
+  for (let hop = 0; hop <= 3; hop++) {
+    await assertPublicURL(u);
+    const res = await fetchOnce(u, { 'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8' });
+    if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+      res.resume();
+      u = new URL(res.headers.location, u);
+      continue;
+    }
+    if (res.statusCode !== 200) { res.resume(); throw new Error('تعذّر جلب الملف من الرابط (رمز ' + res.statusCode + '). تأكد أنه رابط MP3 مباشر.'); }
+    const ct = String(res.headers['content-type'] || '').toLowerCase();
+    const looksAudio = ct.startsWith('audio/') || ct.includes('octet-stream') || /\.mp3($|\?)/i.test(u.pathname + u.search);
+    if (!looksAudio || ct.includes('text/html')) { res.resume(); throw new Error('هذا الرابط ليس ملفًا صوتيًا مباشرًا.'); }
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(dest);
+      let total = 0;
+      res.on('data', chunk => {
+        total += chunk.length;
+        if (total > MAX_BYTES) { res.destroy(new Error('الملف كبير جدًا.')); out.destroy(); }
+      });
+      res.pipe(out);
+      out.on('finish', resolve);
+      out.on('error', reject);
+      res.on('error', reject);
+    });
+    return;
+  }
+  throw new Error('الرابط يحوّل كثيرًا ولا يمكن جلبه.');
+}
+
+function runFfmpeg(input, output, start, duration, bitrate) {
+  return new Promise((resolve, reject) => {
+    const args = ['-hide_banner', '-loglevel', 'error', '-ss', String(start), '-t', String(duration), '-i', input, '-vn', '-codec:a', 'libmp3lame', '-b:a', bitrate + 'k', '-ar', '44100', '-f', 'mp3', '-y', output];
+    const p = spawn(FFMPEG, args);
+    let err = '';
+    p.stderr.on('data', d => { err += d.toString(); });
+    p.on('error', () => reject(new Error('أداة القص غير متاحة حاليًا.')));
+    p.on('close', code => {
+      if (code === 0 && fs.existsSync(output) && fs.statSync(output).size > 0) resolve();
+      else reject(new Error('تعذّر قصّ هذا الملف. تأكد من الرابط والوقتين.'));
+    });
+  });
+}
+
+function sendJSON(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && u.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(PAGE);
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/api/health') { sendJSON(res, 200, { ok: true }); return; }
+    if (req.method === 'POST' && u.pathname === '/api/cut') {
+      let raw = '';
+      req.on('data', c => { raw += c; if (raw.length > 10000) req.destroy(); });
+      req.on('end', async () => {
+        let data;
+        try { data = JSON.parse(raw || '{}'); } catch (e) { sendJSON(res, 400, { error: 'طلب غير صالح.' }); return; }
+        const start = parseTime(data.start);
+        const end = parseTime(data.end);
+        const bitrate = ALLOWED_BITRATES.has(Number(data.bitrate)) ? Number(data.bitrate) : 64;
+        if (!data.url || typeof data.url !== 'string') { sendJSON(res, 400, { error: 'ضع رابط MP3 أولًا.' }); return; }
+        if (isNaN(start) || isNaN(end) || start < 0 || end <= start) { sendJSON(res, 400, { error: 'حدّد وقت بداية ونهاية صحيحين، والنهاية بعد البداية.' }); return; }
+        const duration = end - start;
+        if (duration > MAX_DURATION) { sendJSON(res, 400, { error: 'المقطع طويل جدًا. الحد الأقصى 10 دقائق.' }); return; }
+        const id = crypto.randomBytes(8).toString('hex');
+        const input = path.join(os.tmpdir(), 'mp3cut-' + id + '.bin');
+        const output = path.join(os.tmpdir(), 'mp3cut-' + id + '.mp3');
+        try {
+          await downloadAudio(data.url.trim(), input);
+          await runFfmpeg(input, output, start, duration, bitrate);
+          const stat = fs.statSync(output);
+          res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': stat.size, 'Content-Disposition': 'attachment; filename="clip.mp3"' });
+          fs.createReadStream(output).pipe(res);
+          res.on('finish', () => { try { fs.unlinkSync(input); } catch (e) {} try { fs.unlinkSync(output); } catch (e) {} });
+        } catch (e) {
+          try { fs.unlinkSync(input); } catch (x) {}
+          try { fs.unlinkSync(output); } catch (x) {}
+          sendJSON(res, 400, { error: e.message || 'حدث خطأ أثناء القص.' });
+        }
+      });
+      return;
+    }
+    sendJSON(res, 404, { error: 'غير موجود.' });
+  } catch (e) {
+    sendJSON(res, 500, { error: 'حدث خطأ في الخادم.' });
+  }
+});
+
+server.listen(PORT, () => console.log('mp3-cutter listening on ' + PORT));
