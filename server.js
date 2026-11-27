@@ -82,16 +82,23 @@ const PAGE = `<!DOCTYPE html>
   <div id="status"></div>
   <audio id="resultPlayer" controls style="display:none"></audio>
   <a class="dl" id="dl" download="clip.mp3">⬇️ تنزيل المقطع</a>
-  <p class="hint">الرابط يجب أن يكون رابط ملف صوتي مباشرًا، لا رابط صفحة أو يوتيوب. الموقع يجلب الملف ويقصّه، وأنت تنزّل المقطع فقط.</p>
+  <p class="hint">يقبل رابط MP3 مباشرًا أو رابط صفحة أغنية فيها مشغّل، وسيجد الملف الصوتي بنفسه. الموقع يجلب الملف ويقصّه، وأنت تنزّل المقطع فقط.</p>
 </div>
 <script>
 const $ = id => document.getElementById(id);
 function fmt(t){ if(!isFinite(t)) return '0:00'; t=Math.max(0,Math.floor(t)); const m=Math.floor(t/60), s=t%60; return m+':'+String(s).padStart(2,'0'); }
-$('previewBtn').onclick = () => {
+$('previewBtn').onclick = async () => {
   const u = $('url').value.trim();
   if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
-  const p=$('player'); p.src=u; p.style.display='block'; $('markBtns').style.display='flex';
-  p.play().catch(()=>{});
+  $('status').className=''; $('status').textContent='جارٍ تجهيز المعاينة…';
+  try {
+    const r = await fetch('/api/resolve?url=' + encodeURIComponent(u));
+    const j = await r.json();
+    if(!r.ok) throw new Error(j.error || 'تعذّرت المعاينة.');
+    const p=$('player'); p.src=j.audioUrl; p.style.display='block'; $('markBtns').style.display='flex';
+    $('status').textContent='';
+    p.play().catch(()=>{});
+  } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّرت المعاينة.'; }
 };
 $('markStart').onclick = () => { $('start').value = fmt($('player').currentTime); };
 $('markEnd').onclick = () => { $('end').value = fmt($('player').currentTime); };
@@ -154,35 +161,72 @@ function fetchOnce(u, headers) {
   });
 }
 
-async function downloadAudio(urlStr, dest) {
+function extractAudioURL(html, base) {
+  const candidates = [];
+  const push = v => { if (v) candidates.push(v.replace(/&amp;/g, '&')); };
+  let m;
+  const og = /<meta[^>]+property=["']og:audio(?::secure_url)?["'][^>]*content=["']([^"']+)["']/i.exec(html) || /<meta[^>]+content=["']([^"']+)["'][^>]*property=["']og:audio(?::secure_url)?["']/i.exec(html);
+  if (og) push(og[1]);
+  const tagRe = /<(?:audio|source)[^>]+src=["']([^"']+)["']/gi;
+  while ((m = tagRe.exec(html))) push(m[1]);
+  const absRe = /https?:\/\/[^\s"'<>\\]+\.(?:mp3|m4a|ogg|wav)(?:\?[^\s"'<>\\]*)?/gi;
+  while ((m = absRe.exec(html))) push(m[0]);
+  const relRe = /["']([^"']+\.(?:mp3|m4a|ogg|wav)(?:\?[^"']*)?)["']/gi;
+  while ((m = relRe.exec(html))) push(m[1]);
+  for (const c of candidates) {
+    try { return new URL(c, base); } catch (e) {}
+  }
+  return null;
+}
+
+function readText(res, cap) {
+  return new Promise((resolve, reject) => {
+    let total = 0; const chunks = [];
+    res.on('data', c => { total += c.length; if (total > cap) { res.destroy(); resolve(Buffer.concat(chunks).toString('utf8')); } else chunks.push(c); });
+    res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    res.on('error', reject);
+  });
+}
+
+async function resolveAudioURL(urlStr) {
   let u = new URL(urlStr);
-  for (let hop = 0; hop <= 3; hop++) {
+  for (let hop = 0; hop <= 4; hop++) {
     await assertPublicURL(u);
-    const res = await fetchOnce(u, { 'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8' });
+    const res = await fetchOnce(u, { 'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,text/html,*/*;q=0.8' });
     if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
       res.resume();
       u = new URL(res.headers.location, u);
       continue;
     }
-    if (res.statusCode !== 200) { res.resume(); throw new Error('تعذّر جلب الملف من الرابط (رمز ' + res.statusCode + '). تأكد أنه رابط MP3 مباشر.'); }
+    if (res.statusCode !== 200) { res.resume(); throw new Error('تعذّر جلب الملف من الرابط (رمز ' + res.statusCode + ').'); }
     const ct = String(res.headers['content-type'] || '').toLowerCase();
-    const looksAudio = ct.startsWith('audio/') || ct.includes('octet-stream') || /\.mp3($|\?)/i.test(u.pathname + u.search);
-    if (!looksAudio || ct.includes('text/html')) { res.resume(); throw new Error('هذا الرابط ليس ملفًا صوتيًا مباشرًا.'); }
-    await new Promise((resolve, reject) => {
-      const out = fs.createWriteStream(dest);
-      let total = 0;
-      res.on('data', chunk => {
-        total += chunk.length;
-        if (total > MAX_BYTES) { res.destroy(new Error('الملف كبير جدًا.')); out.destroy(); }
-      });
-      res.pipe(out);
-      out.on('finish', resolve);
-      out.on('error', reject);
-      res.on('error', reject);
-    });
-    return;
+    const looksAudio = ct.startsWith('audio/') || ct.includes('octet-stream') || /\.(mp3|m4a|ogg|wav)($|\?)/i.test(u.pathname + u.search);
+    if (looksAudio && !ct.includes('text/html')) { res.resume(); return u; }
+    const html = await readText(res, 3 * 1024 * 1024);
+    const found = extractAudioURL(html, u);
+    if (!found) throw new Error('لم أجد ملفًا صوتيًا في هذه الصفحة. ضع رابط MP3 مباشرًا أو رابط صفحة أغنية فيها مشغّل.');
+    u = found;
   }
   throw new Error('الرابط يحوّل كثيرًا ولا يمكن جلبه.');
+}
+
+async function downloadAudio(urlStr, dest) {
+  const u = await resolveAudioURL(urlStr);
+  await assertPublicURL(u);
+  const res = await fetchOnce(u, { 'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8' });
+  if (res.statusCode !== 200) { res.resume(); throw new Error('تعذّر جلب الملف الصوتي (رمز ' + res.statusCode + ').'); }
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(dest);
+    let total = 0;
+    res.on('data', chunk => {
+      total += chunk.length;
+      if (total > MAX_BYTES) { res.destroy(new Error('الملف كبير جدًا.')); out.destroy(); }
+    });
+    res.pipe(out);
+    out.on('finish', resolve);
+    out.on('error', reject);
+    res.on('error', reject);
+  });
 }
 
 function runFfmpeg(input, output, start, duration, bitrate) {
@@ -214,6 +258,15 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/api/health') { sendJSON(res, 200, { ok: true }); return; }
+    if (req.method === 'GET' && u.pathname === '/api/resolve') {
+      const target = u.searchParams.get('url') || '';
+      if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
+      try {
+        const audio = await resolveAudioURL(target.trim());
+        sendJSON(res, 200, { audioUrl: audio.href });
+      } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الرابط.' }); }
+      return;
+    }
     if (req.method === 'POST' && u.pathname === '/api/cut') {
       let raw = '';
       req.on('data', c => { raw += c; if (raw.length > 10000) req.destroy(); });
