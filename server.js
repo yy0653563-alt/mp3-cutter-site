@@ -171,8 +171,10 @@ player.addEventListener('play', () => { $('playSel').textContent = '⏸️'; });
 $('playSel').onclick = () => {
   if (!player.paused) { player.pause(); playingSel = false; return; }
   if (player.currentTime < startSec || player.currentTime >= endSec) player.currentTime = startSec;
-  playingSel = true; player.play().catch(()=>{});
+  playingSel = true;
+  player.play().catch(() => { $('status').className='err'; $('status').textContent='تعذّر تشغيل الصوت، انتظر قليلًا ثم اضغط التشغيل مرة أخرى.'; });
 };
+player.addEventListener('error', () => { $('status').className='err'; $('status').textContent='تعذّر تشغيل الصوت من المصدر.'; });
 $('back10').onclick = () => { player.currentTime = Math.max(0, player.currentTime - 10); };
 $('fwd10').onclick = () => { player.currentTime = Math.min(dur, player.currentTime + 10); };
 window.addEventListener('resize', drawWave);
@@ -191,7 +193,7 @@ $('previewBtn').onclick = async () => {
     const r = await fetch('/api/resolve?url=' + encodeURIComponent(u));
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || 'تعذّر جلب الأغنية.');
-    player.src = j.audioUrl;
+    player.src = '/api/audio?url=' + encodeURIComponent(u);
     if (j.duration > 0) {
       dur = j.duration; startSec = 0; endSec = Math.min(30, dur);
       $('timeline').style.display = 'block';
@@ -486,6 +488,25 @@ const server = http.createServer(async (req, res) => {
         if (!duration) duration = await probeDuration(audio);
         sendJSON(res, 200, { audioUrl: audio.href, duration });
       } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الرابط.' }); }
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/api/audio') {
+      const target = u.searchParams.get('url') || '';
+      if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
+      try {
+        const audio = await resolveAudioURL(target.trim());
+        await assertPublicURL(audio);
+        const headers = { 'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8' };
+        if (req.headers.range) headers.Range = req.headers.range;
+        const up = await fetchOnce(audio, headers);
+        if (up.statusCode !== 200 && up.statusCode !== 206) { up.resume(); sendJSON(res, 400, { error: 'تعذّر تشغيل الصوت من المصدر.' }); return; }
+        const out = { 'Content-Type': up.headers['content-type'] || 'audio/mpeg', 'Accept-Ranges': 'bytes' };
+        if (up.headers['content-length']) out['Content-Length'] = up.headers['content-length'];
+        if (up.headers['content-range']) out['Content-Range'] = up.headers['content-range'];
+        res.writeHead(up.statusCode, out);
+        up.pipe(res);
+        req.on('close', () => { try { up.destroy(); } catch (e) {} });
+      } catch (e) { if (!res.headersSent) sendJSON(res, 400, { error: e.message || 'تعذّر تشغيل الصوت.' }); }
       return;
     }
     if (req.method === 'GET' && u.pathname === '/api/waveform') {
