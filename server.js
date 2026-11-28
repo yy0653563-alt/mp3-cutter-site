@@ -104,28 +104,41 @@ let dur = 0, startSec = 0, endSec = 0, playingSel = false, peaks = [];
 const player = $('player'), track = $('track'), wave = $('wave');
 function fmtT(t){ if(!isFinite(t)) return '00:00.0'; t=Math.max(0,t); const m=Math.floor(t/60), s=t-m*60; return String(m).padStart(2,'0')+':'+s.toFixed(1).padStart(4,'0'); }
 function pct(t){ return dur ? (t / dur * 100) : 0; }
-function drawWave(){
+let waveDim = null, waveBright = null, waveW = 0, waveH = 0;
+function renderWaveBases(){
   const dpr = window.devicePixelRatio || 1;
   const w = track.clientWidth, h = track.clientHeight;
+  if (!w || !h) return;
+  waveW = w; waveH = h;
   wave.width = w * dpr; wave.height = h * dpr;
-  const ctx = wave.getContext('2d'); ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, w, h);
-  const mid = h / 2;
-  if (!peaks.length) {
-    for (let x = 0; x < w; x += 3) {
-      const t = dur * x / w;
-      ctx.fillStyle = (t >= startSec && t <= endSec) ? '#2ee66b' : '#14532d';
-      ctx.fillRect(x, mid - 3, 2, 6);
+  const mk = color => {
+    const c = document.createElement('canvas'); c.width = w * dpr; c.height = h * dpr;
+    const ctx = c.getContext('2d'); ctx.scale(dpr, dpr);
+    const mid = h / 2; ctx.fillStyle = color;
+    if (!peaks.length) {
+      for (let x = 0; x < w; x += 3) ctx.fillRect(x, mid - 3, 2, 6);
+    } else {
+      for (let x = 0; x < w; x++) {
+        const idx = Math.min(peaks.length - 1, Math.floor(x / w * peaks.length));
+        const amp = Math.max(0.02, peaks[idx]) * (mid - 4);
+        ctx.fillRect(x, mid - amp, 1, amp * 2);
+      }
     }
-    return;
-  }
-  for (let x = 0; x < w; x++) {
-    const t = dur * x / w;
-    const idx = Math.min(peaks.length - 1, Math.floor(x / w * peaks.length));
-    const amp = Math.max(0.02, peaks[idx]) * (mid - 4);
-    ctx.fillStyle = (t >= startSec && t <= endSec) ? '#2ee66b' : '#14532d';
-    ctx.fillRect(x, mid - amp, 1, amp * 2);
-  }
+    return c;
+  };
+  waveDim = mk('#14532d'); waveBright = mk('#2ee66b');
+}
+function drawWave(){
+  if (!waveDim || track.clientWidth !== waveW || track.clientHeight !== waveH) renderWaveBases();
+  if (!waveDim) return;
+  const dpr = window.devicePixelRatio || 1;
+  const ctx = wave.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, wave.width, wave.height);
+  ctx.drawImage(waveDim, 0, 0);
+  const sx = Math.floor(pct(startSec) / 100 * wave.width);
+  const ex = Math.ceil(pct(endSec) / 100 * wave.width);
+  if (ex > sx) ctx.drawImage(waveBright, sx, 0, ex - sx, wave.height, sx, 0, ex - sx, wave.height);
 }
 function draw(){
   $('hStart').style.left = pct(startSec) + '%';
@@ -145,13 +158,20 @@ function posToTime(clientX){
 function dragHandle(el, isStart){
   el.addEventListener('pointerdown', e => {
     e.preventDefault(); el.setPointerCapture(e.pointerId);
+    let lastSeek = 0;
     const move = ev => {
       const t = posToTime(ev.clientX);
       if (isStart) startSec = Math.min(t, endSec - 0.5); else endSec = Math.max(t, startSec + 0.5);
       startSec = Math.max(0, startSec); endSec = Math.min(dur, endSec);
       draw();
+      const now = Date.now();
+      if (now - lastSeek > 250) { lastSeek = now; try { player.currentTime = isStart ? startSec : Math.max(startSec, endSec - 3); } catch (x) {} }
     };
-    const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); };
+    const up = () => {
+      el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up);
+      try { player.currentTime = isStart ? startSec : Math.max(startSec, endSec - 3); } catch (x) {}
+      playingSel = true; player.play().catch(()=>{});
+    };
     el.addEventListener('pointermove', move);
     el.addEventListener('pointerup', up);
   });
@@ -162,12 +182,14 @@ track.addEventListener('pointerdown', e => {
   if (e.target === $('hStart') || e.target === $('hEnd') || e.target.closest('.handle')) return;
   player.currentTime = posToTime(e.clientX);
 });
-player.addEventListener('timeupdate', () => {
+function tickPlayhead(){
   $('playhead').style.left = pct(player.currentTime) + '%';
   if (playingSel && player.currentTime >= endSec) { player.pause(); playingSel = false; $('playSel').textContent = '▶️'; }
-});
+  if (!player.paused) requestAnimationFrame(tickPlayhead);
+}
+player.addEventListener('play', () => { $('playSel').textContent = '⏸️'; requestAnimationFrame(tickPlayhead); });
 player.addEventListener('pause', () => { $('playSel').textContent = '▶️'; });
-player.addEventListener('play', () => { $('playSel').textContent = '⏸️'; });
+player.addEventListener('seeked', () => { $('playhead').style.left = pct(player.currentTime) + '%'; });
 $('playSel').onclick = () => {
   if (!player.paused) { player.pause(); playingSel = false; return; }
   if (player.currentTime < startSec || player.currentTime >= endSec) player.currentTime = startSec;
@@ -177,7 +199,7 @@ $('playSel').onclick = () => {
 player.addEventListener('error', () => { $('status').className='err'; $('status').textContent='تعذّر تشغيل الصوت من المصدر.'; });
 $('back10').onclick = () => { player.currentTime = Math.max(0, player.currentTime - 10); };
 $('fwd10').onclick = () => { player.currentTime = Math.min(dur, player.currentTime + 10); };
-window.addEventListener('resize', drawWave);
+window.addEventListener('resize', () => { waveDim = null; drawWave(); });
 player.addEventListener('loadedmetadata', () => {
   if (!dur) { dur = player.duration || 0; startSec = 0; endSec = Math.min(30, dur); }
   $('timeline').style.display = 'block';
@@ -202,7 +224,7 @@ $('previewBtn').onclick = async () => {
     }
     player.load();
     fetch('/api/waveform?url=' + encodeURIComponent(u)).then(x => x.json()).then(wj => {
-      if (wj && wj.peaks) { peaks = wj.peaks; if (wj.duration) dur = wj.duration; draw(); }
+      if (wj && wj.peaks) { peaks = wj.peaks; waveDim = null; if (wj.duration) dur = wj.duration; draw(); }
     }).catch(()=>{});
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
@@ -335,9 +357,18 @@ async function downloadAudio(urlStr, dest) {
   });
 }
 
+const resolvedCache = new Map();
+async function resolveCached(urlStr) {
+  const hit = resolvedCache.get(urlStr);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.audio;
+  const audio = await resolveAudioURL(urlStr);
+  resolvedCache.set(urlStr, { audio, at: Date.now() });
+  return audio;
+}
+
 const cacheInFlight = new Map();
 async function getCachedAudio(urlStr) {
-  const audioUrl = await resolveAudioURL(urlStr);
+  const audioUrl = await resolveCached(urlStr);
   const key = crypto.createHash('sha1').update(audioUrl.href).digest('hex');
   const file = path.join(os.tmpdir(), 'mp3cache-' + key + '.bin');
   try {
@@ -482,8 +513,9 @@ const server = http.createServer(async (req, res) => {
       const target = u.searchParams.get('url') || '';
       if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
       try {
-        const audio = await resolveAudioURL(target.trim());
+        const audio = await resolveCached(target.trim());
         await assertPublicURL(audio);
+        getCachedAudio(target.trim()).catch(() => {});
         let duration = await probeDurationFast(audio);
         if (!duration) duration = await probeDuration(audio);
         sendJSON(res, 200, { audioUrl: audio.href, duration });
@@ -494,8 +526,28 @@ const server = http.createServer(async (req, res) => {
       const target = u.searchParams.get('url') || '';
       if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
       try {
-        const audio = await resolveAudioURL(target.trim());
+        const audio = await resolveCached(target.trim());
         await assertPublicURL(audio);
+        const key = crypto.createHash('sha1').update(audio.href).digest('hex');
+        const cachedFile = path.join(os.tmpdir(), 'mp3cache-' + key + '.bin');
+        let stat = null;
+        try { stat = fs.statSync(cachedFile); } catch (e) {}
+        if (stat && stat.size > 0 && Date.now() - stat.mtimeMs < 30 * 60 * 1000) {
+          const range = req.headers.range;
+          if (range) {
+            const m = /bytes=(\d*)-(\d*)/.exec(range);
+            let start = m && m[1] ? Number(m[1]) : 0;
+            let end = m && m[2] ? Number(m[2]) : stat.size - 1;
+            end = Math.min(end, stat.size - 1);
+            res.writeHead(206, { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes', 'Content-Range': 'bytes ' + start + '-' + end + '/' + stat.size, 'Content-Length': end - start + 1 });
+            fs.createReadStream(cachedFile, { start, end }).pipe(res);
+          } else {
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes', 'Content-Length': stat.size });
+            fs.createReadStream(cachedFile).pipe(res);
+          }
+          return;
+        }
+        getCachedAudio(target.trim()).catch(() => {});
         const headers = { 'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8' };
         if (req.headers.range) headers.Range = req.headers.range;
         const up = await fetchOnce(audio, headers);
