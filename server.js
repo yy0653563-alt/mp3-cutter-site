@@ -10,7 +10,7 @@ const { spawn } = require('child_process');
 const { URL } = require('url');
 
 const PORT = process.env.PORT || 3000;
-const MAX_BYTES = 80 * 1024 * 1024;
+const MAX_BYTES = 300 * 1024 * 1024;
 const MAX_DURATION = 600;
 const ALLOWED_BITRATES = new Set([48, 64, 96, 128]);
 let FFMPEG = 'ffmpeg';
