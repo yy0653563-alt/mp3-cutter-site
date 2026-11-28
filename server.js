@@ -228,21 +228,12 @@ $('previewBtn').onclick = async () => {
     }).catch(()=>{});
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
-$('cutBtn').onclick = async () => {
+$('cutBtn').onclick = () => {
   const st=$('status');
   if(!dur){ st.className='err'; st.textContent='اضغط «جلب الأغنية» أولًا وحدّد المقطع بالحاجزين.'; return; }
-  st.className=''; st.textContent='جارٍ جلب الملف وقصّه… قد يستغرق قليلًا.';
-  $('cutBtn').disabled=true; $('dl').style.display='none'; $('resultPlayer').style.display='none';
-  try {
-    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), start:startSec, end:endSec, bitrate:Number($('bitrate').value) }) });
-    if(!r.ok){ let m='فشل القص.'; try{ const j=await r.json(); if(j.error) m=j.error; }catch(e){} throw new Error(m); }
-    const blob = await r.blob();
-    const obj = URL.createObjectURL(blob);
-    const dl=$('dl'); dl.href=obj; dl.style.display='block';
-    const rp=$('resultPlayer'); rp.src=obj; rp.style.display='block';
-    st.textContent='تم القص. حجم المقطع: ' + (blob.size/1024).toFixed(0) + ' كيلوبايت.';
-  } catch(e){ st.className='err'; st.textContent=e.message || 'حدث خطأ.'; }
-  $('cutBtn').disabled=false;
+  const q = '/api/cut?url=' + encodeURIComponent($('url').value.trim()) + '&start=' + startSec + '&end=' + endSec + '&bitrate=' + Number($('bitrate').value);
+  const a = document.createElement('a'); a.href = q; a.download = 'clip.mp3'; document.body.appendChild(a); a.click(); a.remove();
+  st.className=''; st.textContent='بدأ تنزيل المقطع. تابع تقدّمه في تنزيلات المتصفح.';
 };
 </script>
 </body>
@@ -569,6 +560,23 @@ const server = http.createServer(async (req, res) => {
         const wave = await computeWaveform(input);
         sendJSON(res, 200, wave);
       } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر رسم الموجة.' }); }
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/api/cut') {
+      const target = u.searchParams.get('url') || '';
+      const start = parseTime(Number(u.searchParams.get('start')));
+      const end = parseTime(Number(u.searchParams.get('end')));
+      const bitrate = ALLOWED_BITRATES.has(Number(u.searchParams.get('bitrate'))) ? Number(u.searchParams.get('bitrate')) : 64;
+      if (!target || isNaN(start) || isNaN(end) || start < 0 || end <= start || end - start > MAX_DURATION) { sendJSON(res, 400, { error: 'طلب قص غير صالح.' }); return; }
+      try {
+        const input = await getCachedAudio(target.trim());
+        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Disposition': 'attachment; filename="clip.mp3"' });
+        const args = ['-hide_banner', '-loglevel', 'error', '-ss', String(start), '-t', String(end - start), '-i', input, '-vn', '-codec:a', 'libmp3lame', '-b:a', bitrate + 'k', '-ar', '44100', '-f', 'mp3', 'pipe:1'];
+        const p = spawn(FFMPEG, args);
+        p.stdout.pipe(res);
+        p.on('error', () => { try { res.end(); } catch (e) {} });
+        req.on('close', () => { try { p.kill(); } catch (e) {} });
+      } catch (e) { if (!res.headersSent) sendJSON(res, 400, { error: e.message || 'حدث خطأ أثناء القص.' }); }
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/cut') {
