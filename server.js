@@ -228,12 +228,29 @@ $('previewBtn').onclick = async () => {
     }).catch(()=>{});
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
-$('cutBtn').onclick = () => {
+$('cutBtn').onclick = async () => {
   const st=$('status');
   if(!dur){ st.className='err'; st.textContent='اضغط «جلب الأغنية» أولًا وحدّد المقطع بالحاجزين.'; return; }
-  const q = '/api/cut?url=' + encodeURIComponent($('url').value.trim()) + '&start=' + startSec + '&end=' + endSec + '&bitrate=' + Number($('bitrate').value);
-  const a = document.createElement('a'); a.href = q; a.download = 'clip.mp3'; document.body.appendChild(a); a.click(); a.remove();
-  st.className=''; st.textContent='بدأ تنزيل المقطع. تابع تقدّمه في تنزيلات المتصفح.';
+  st.className=''; st.textContent='جارٍ قصّ المقطع…';
+  $('cutBtn').disabled=true; $('dl').style.display='none'; $('resultPlayer').style.display='none';
+  try {
+    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), start:startSec, end:endSec, bitrate:Number($('bitrate').value) }) });
+    if(!r.ok){ let m='فشل القص.'; try{ const j=await r.json(); if(j.error) m=j.error; }catch(e){} throw new Error(m); }
+    const total = Number(r.headers.get('content-length')) || 0;
+    const reader = r.body.getReader(); const chunks = []; let got = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); got += value.length;
+      st.textContent = 'جارٍ تنزيل المقطع… ' + (got/1024).toFixed(0) + (total ? ' من ' + (total/1024).toFixed(0) : '') + ' كيلوبايت';
+    }
+    const blob = new Blob(chunks, { type: 'audio/mpeg' });
+    const obj = URL.createObjectURL(blob);
+    const dl=$('dl'); dl.href=obj; dl.style.display='block';
+    const rp=$('resultPlayer'); rp.src=obj; rp.style.display='block';
+    st.textContent='تم القص. حجم المقطع: ' + (blob.size/1024).toFixed(0) + ' كيلوبايت. اضغط «تنزيل المقطع».';
+  } catch(e){ st.className='err'; st.textContent=e.message || 'حدث خطأ.'; }
+  $('cutBtn').disabled=false;
 };
 </script>
 </body>
