@@ -215,9 +215,22 @@ $('file').onchange = async () => {
   $('status').className=''; $('status').textContent='جارٍ رفع الملف الكامل…';
   dur = 0; peaks = []; uploadId = '';
   try {
-    const r = await fetch('/api/upload', { method:'POST', headers:{'Content-Type': f.type || 'audio/mpeg'}, body:f });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.error || 'تعذّر رفع الملف.');
+    const j = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload');
+      xhr.setRequestHeader('Content-Type', f.type || 'audio/mpeg');
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable) $('status').textContent = 'جارٍ رفع الملف من الهاتف… ' + Math.round(e.loaded / e.total * 100) + '%';
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new Error(data.error || 'تعذّر رفع الملف.'));
+      };
+      xhr.onerror = () => reject(new Error('تعذّر رفع الملف، تحقق من الاتصال وجرّب مرة أخرى.'));
+      xhr.send(f);
+    });
     uploadId = j.id; dur = j.duration || 0; peaks = j.peaks || []; waveDim = null;
     startSec = 0; endSec = Math.min(30, dur);
     player.src = URL.createObjectURL(f);
@@ -253,6 +266,8 @@ $('cutBtn').onclick = async () => {
   const st=$('status');
   if(!dur){ st.className='err'; st.textContent='اضغط «جلب الأغنية» أولًا وحدّد المقطع بالحاجزين.'; return; }
   st.className=''; st.textContent='جارٍ قصّ المقطع…';
+  const cutT0 = Date.now();
+  const cutTimer = setInterval(() => { st.textContent = 'جارٍ قصّ المقطع… ' + Math.round((Date.now() - cutT0) / 1000) + ' ثانية'; }, 1000);
   $('cutBtn').disabled=true; $('dl').style.display='none'; $('resultPlayer').style.display='none';
   try {
     const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), uploadId, start:startSec, end:endSec, bitrate:Number($('bitrate').value) }) });
@@ -271,6 +286,7 @@ $('cutBtn').onclick = async () => {
     const rp=$('resultPlayer'); rp.src=obj; rp.style.display='block';
     st.textContent='تم القص. حجم المقطع: ' + (blob.size/1024).toFixed(0) + ' كيلوبايت. اضغط «تنزيل المقطع».';
   } catch(e){ st.className='err'; st.textContent=e.message || 'حدث خطأ.'; }
+  clearInterval(cutTimer);
   $('cutBtn').disabled=false;
 };
 </script>
