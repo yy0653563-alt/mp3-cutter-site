@@ -361,7 +361,10 @@ async function resolveAudioURL(urlStr) {
     if (looksAudio && !ct.includes('text/html')) { res.resume(); return u; }
     const html = await readText(res, 3 * 1024 * 1024);
     const found = extractAudioURL(html, u);
-    if (!found) throw new Error('لم أجد ملفًا صوتيًا في هذه الصفحة. ضع رابط MP3 مباشرًا أو رابط صفحة أغنية فيها مشغّل.');
+    if (!found) {
+      if (u.hostname.toLowerCase().includes('spotify.com')) throw new Error('سبوتفاي لا يعطي معاينة صوتية لهذه الأغنية، والأغنية الكاملة محمية عنده. ارفع ملف MP3 الكامل من هاتفك في الأسفل ثم قصّه.');
+      throw new Error('لم أجد ملفًا صوتيًا في هذه الصفحة. ضع رابط MP3 مباشرًا أو رابط صفحة أغنية فيها مشغّل.');
+    }
     u = found;
   }
   throw new Error('الرابط يحوّل كثيرًا ولا يمكن جلبه.');
