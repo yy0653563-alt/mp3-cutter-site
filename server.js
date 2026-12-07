@@ -65,6 +65,8 @@ const PAGE = `<!DOCTYPE html>
   <label>رابط MP3 المباشر</label>
   <input id="url" dir="ltr" type="url" inputmode="url" placeholder="https://example.com/song.mp3">
   <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية لتحديد المقطع</button>
+  <label>أو ارفع ملف MP3 كاملًا من هاتفك</label>
+  <input id="file" type="file" accept="audio/*,.mp3,.m4a,.ogg,.wav">
   <audio id="player" preload="metadata" style="display:none"></audio>
   <div id="timeline">
     <div class="wavewrap" id="track">
@@ -206,7 +208,26 @@ player.addEventListener('loadedmetadata', () => {
   draw();
   $('status').textContent = 'حرّك الحاجزين واسمع المقطع، ثم اضغط احفظ.';
 });
+let uploadId = '';
+$('file').onchange = async () => {
+  const f = $('file').files[0];
+  if (!f) return;
+  $('status').className=''; $('status').textContent='جارٍ رفع الملف الكامل…';
+  dur = 0; peaks = []; uploadId = '';
+  try {
+    const r = await fetch('/api/upload', { method:'POST', headers:{'Content-Type': f.type || 'audio/mpeg'}, body:f });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'تعذّر رفع الملف.');
+    uploadId = j.id; dur = j.duration || 0; peaks = j.peaks || []; waveDim = null;
+    startSec = 0; endSec = Math.min(30, dur);
+    player.src = URL.createObjectURL(f);
+    $('timeline').style.display = 'block';
+    draw();
+    $('status').textContent = 'تم رفع الملف الكامل. حرّك الحاجزين واسمع المقطع، ثم اضغط احفظ.';
+  } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر رفع الملف.'; }
+};
 $('previewBtn').onclick = async () => {
+  uploadId = '';
   const u = $('url').value.trim();
   if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
   $('status').className=''; $('status').textContent='جارٍ جلب الأغنية…';
@@ -234,7 +255,7 @@ $('cutBtn').onclick = async () => {
   st.className=''; st.textContent='جارٍ قصّ المقطع…';
   $('cutBtn').disabled=true; $('dl').style.display='none'; $('resultPlayer').style.display='none';
   try {
-    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), start:startSec, end:endSec, bitrate:Number($('bitrate').value) }) });
+    const r = await fetch('/api/cut', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url:$('url').value.trim(), uploadId, start:startSec, end:endSec, bitrate:Number($('bitrate').value) }) });
     if(!r.ok){ let m='فشل القص.'; try{ const j=await r.json(); if(j.error) m=j.error; }catch(e){} throw new Error(m); }
     const total = Number(r.headers.get('content-length')) || 0;
     const reader = r.body.getReader(); const chunks = []; let got = 0;
@@ -508,6 +529,8 @@ function sendJSON(res, code, obj) {
   res.end(body);
 }
 
+const uploads = new Map();
+
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
@@ -596,6 +619,31 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { if (!res.headersSent) sendJSON(res, 400, { error: e.message || 'حدث خطأ أثناء القص.' }); }
       return;
     }
+    if (req.method === 'POST' && u.pathname === '/api/upload') {
+      const id = crypto.randomBytes(10).toString('hex');
+      const file = path.join(os.tmpdir(), 'mp3upload-' + id + '.bin');
+      const out = fs.createWriteStream(file);
+      let total = 0;
+      req.on('data', c => {
+        total += c.length;
+        if (total > 80 * 1024 * 1024) { req.destroy(); out.destroy(); }
+      });
+      req.pipe(out);
+      out.on('finish', async () => {
+        try {
+          if (!total) throw new Error('الملف فارغ.');
+          const wave = await computeWaveform(file);
+          uploads.set(id, file);
+          setTimeout(() => { uploads.delete(id); try { fs.unlinkSync(file); } catch (e) {} }, 30 * 60 * 1000);
+          sendJSON(res, 200, { id, duration: wave.duration, peaks: wave.peaks });
+        } catch (e) {
+          try { fs.unlinkSync(file); } catch (x) {}
+          sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الملف.' });
+        }
+      });
+      out.on('error', () => { if (!res.headersSent) sendJSON(res, 400, { error: 'تعذّر رفع الملف.' }); });
+      return;
+    }
     if (req.method === 'POST' && u.pathname === '/api/cut') {
       let raw = '';
       req.on('data', c => { raw += c; if (raw.length > 10000) req.destroy(); });
@@ -605,14 +653,15 @@ const server = http.createServer(async (req, res) => {
         const start = parseTime(data.start);
         const end = parseTime(data.end);
         const bitrate = ALLOWED_BITRATES.has(Number(data.bitrate)) ? Number(data.bitrate) : 64;
-        if (!data.url || typeof data.url !== 'string') { sendJSON(res, 400, { error: 'ضع رابط MP3 أولًا.' }); return; }
+        if (!data.uploadId && (!data.url || typeof data.url !== 'string')) { sendJSON(res, 400, { error: 'ضع رابط MP3 أو ارفع ملفًا أولًا.' }); return; }
         if (isNaN(start) || isNaN(end) || start < 0 || end <= start) { sendJSON(res, 400, { error: 'حدّد وقت بداية ونهاية صحيحين، والنهاية بعد البداية.' }); return; }
         const duration = end - start;
         if (duration > MAX_DURATION) { sendJSON(res, 400, { error: 'المقطع طويل جدًا. الحد الأقصى 10 دقائق.' }); return; }
         const id = crypto.randomBytes(8).toString('hex');
         const output = path.join(os.tmpdir(), 'mp3cut-' + id + '.mp3');
         try {
-          const input = await getCachedAudio(data.url.trim());
+          const input = data.uploadId ? uploads.get(String(data.uploadId)) : await getCachedAudio(data.url.trim());
+          if (!input) throw new Error('انتهت صلاحية الملف المرفوع، ارفعه مرة أخرى.');
           await runFfmpeg(input, output, start, duration, bitrate);
           const stat = fs.statSync(output);
           res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': stat.size, 'Content-Disposition': 'attachment; filename="clip.mp3"' });
