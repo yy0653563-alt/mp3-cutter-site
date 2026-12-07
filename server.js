@@ -62,10 +62,10 @@ const PAGE = `<!DOCTYPE html>
   <h1>✂️ قصّ MP3</h1>
   <p class="sub">ضع رابط MP3 مباشرًا، حدّد المقطع، وسيصلك مضغوطًا بحجم صغير. بلا مفتاح وبلا تسجيل.</p>
 
-  <label>رابط MP3 المباشر</label>
+  <label>الخيار الأول: من رابط</label>
   <input id="url" dir="ltr" type="url" inputmode="url" placeholder="https://example.com/song.mp3">
-  <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية لتحديد المقطع</button>
-  <label>أو ارفع ملف MP3 كاملًا من هاتفك</label>
+  <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية من الرابط</button>
+  <label>الخيار الثاني: من ملفات الهاتف</label>
   <input id="file" type="file" accept="audio/*,.mp3,.m4a,.ogg,.wav">
   <audio id="player" preload="metadata" style="display:none"></audio>
   <div id="timeline">
