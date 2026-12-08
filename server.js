@@ -220,7 +220,10 @@ $('file').onchange = async () => {
       xhr.open('POST', '/api/upload');
       xhr.setRequestHeader('Content-Type', f.type || 'audio/mpeg');
       xhr.upload.onprogress = e => {
-        if (e.lengthComputable) $('status').textContent = 'جارٍ رفع الملف من الهاتف… ' + Math.round(e.loaded / e.total * 100) + '%';
+        if (e.lengthComputable) {
+          const pc = Math.round(e.loaded / e.total * 100);
+          $('status').textContent = pc >= 100 ? 'اكتمل الرفع، جارٍ تجهيز الملف…' : 'جارٍ رفع الملف من الهاتف… ' + pc + '%';
+        }
       };
       xhr.onload = () => {
         let data = {};
@@ -237,6 +240,11 @@ $('file').onchange = async () => {
     $('timeline').style.display = 'block';
     draw();
     $('status').textContent = 'تم رفع الملف الكامل. حرّك الحاجزين واسمع المقطع، ثم اضغط احفظ.';
+    if (!peaks.length) {
+      fetch('/api/waveform-upload?id=' + encodeURIComponent(uploadId)).then(x => x.json()).then(wj => {
+        if (wj && wj.peaks) { peaks = wj.peaks; waveDim = null; if (!dur && wj.duration) { dur = wj.duration; endSec = Math.min(30, dur); } draw(); }
+      }).catch(()=>{});
+    }
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر رفع الملف.'; }
 };
 $('previewBtn').onclick = async () => {
@@ -648,19 +656,22 @@ const server = http.createServer(async (req, res) => {
         if (total > 80 * 1024 * 1024) { req.destroy(); out.destroy(); }
       });
       req.pipe(out);
-      out.on('finish', async () => {
-        try {
-          if (!total) throw new Error('الملف فارغ.');
-          const wave = await computeWaveform(file);
-          uploads.set(id, file);
-          setTimeout(() => { uploads.delete(id); try { fs.unlinkSync(file); } catch (e) {} }, 30 * 60 * 1000);
-          sendJSON(res, 200, { id, duration: wave.duration, peaks: wave.peaks });
-        } catch (e) {
-          try { fs.unlinkSync(file); } catch (x) {}
-          sendJSON(res, 400, { error: e.message || 'تعذّر قراءة الملف.' });
-        }
+      out.on('finish', () => {
+        if (!total) { try { fs.unlinkSync(file); } catch (x) {} sendJSON(res, 400, { error: 'الملف فارغ.' }); return; }
+        uploads.set(id, file);
+        setTimeout(() => { uploads.delete(id); try { fs.unlinkSync(file); } catch (e) {} }, 30 * 60 * 1000);
+        sendJSON(res, 200, { id });
       });
       out.on('error', () => { if (!res.headersSent) sendJSON(res, 400, { error: 'تعذّر رفع الملف.' }); });
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/api/waveform-upload') {
+      const file = uploads.get(String(u.searchParams.get('id') || ''));
+      if (!file) { sendJSON(res, 400, { error: 'انتهت صلاحية الملف المرفوع، ارفعه مرة أخرى.' }); return; }
+      try {
+        const wave = await computeWaveform(file);
+        sendJSON(res, 200, wave);
+      } catch (e) { sendJSON(res, 400, { error: e.message || 'تعذّر رسم الموجة.' }); }
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/cut') {
