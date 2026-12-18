@@ -11,7 +11,7 @@ const { URL } = require('url');
 
 const PORT = process.env.PORT || 3000;
 const MAX_BYTES = 300 * 1024 * 1024;
-const MAX_DURATION = 600;
+const MAX_DURATION = 1800;
 const ALLOWED_BITRATES = new Set([48, 64, 96, 128]);
 let FFMPEG = 'ffmpeg';
 try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) { FFMPEG = 'ffmpeg'; }
@@ -65,7 +65,7 @@ const PAGE = `<!DOCTYPE html>
   <label>الخيار الأول: من رابط</label>
   <input id="url" dir="ltr" type="url" inputmode="url" placeholder="https://example.com/song.mp3">
   <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية من الرابط</button>
-  <label>الخيار الثاني: من ملفات الهاتف (صوت أو فيديو، حتى لو حجمه كبير)</label>
+  <label>الخيار الثاني: من ملفات الهاتف (صوت أو فيديو، حتى 250 ميغا)</label>
   <input id="file" type="file" accept="audio/*,video/*,.mp3,.m4a,.ogg,.wav,.mp4,.webm,.mkv">
   <label>الخيار الثالث: من رابط يوتيوب</label>
   <input id="yturl" dir="ltr" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=...">
@@ -284,7 +284,7 @@ $('previewBtn').onclick = async () => {
   } catch(e){ clearInterval(fetchTimer); $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
 $('shrinkBtn').onclick = () => {
-  if(!dur){ $('status').className='err'; $('status').textContent='ارفع الملف أولًا من «الخيار الثاني».'; return; }
+  if(!dur){ $('status').className='err'; $('status').textContent = uploadId ? 'الملف عم يتجهّز، انتظر ثواني واضغط الزر مرة ثانية.' : 'ارفع الملف أولًا من «الخيار الثاني».'; return; }
   startSec = 0; endSec = dur; draw();
   $('cutBtn').click();
 };
@@ -726,11 +726,12 @@ const server = http.createServer(async (req, res) => {
         if (total > 250 * 1024 * 1024) { req.destroy(); out.destroy(); }
       });
       req.pipe(out);
-      out.on('finish', () => {
+      out.on('finish', async () => {
         if (!total) { try { fs.unlinkSync(file); } catch (x) {} sendJSON(res, 400, { error: 'الملف فارغ.' }); return; }
         uploads.set(id, file);
         setTimeout(() => { uploads.delete(id); try { fs.unlinkSync(file); } catch (e) {} }, 30 * 60 * 1000);
-        sendJSON(res, 200, { id });
+        const duration = await probeDuration(file);
+        sendJSON(res, 200, { id, duration });
       });
       out.on('error', () => { if (!res.headersSent) sendJSON(res, 400, { error: 'تعذّر رفع الملف.' }); });
       return;
@@ -756,7 +757,7 @@ const server = http.createServer(async (req, res) => {
         if (!data.uploadId && (!data.url || typeof data.url !== 'string')) { sendJSON(res, 400, { error: 'ضع رابط MP3 أو ارفع ملفًا أولًا.' }); return; }
         if (isNaN(start) || isNaN(end) || start < 0 || end <= start) { sendJSON(res, 400, { error: 'حدّد وقت بداية ونهاية صحيحين، والنهاية بعد البداية.' }); return; }
         const duration = end - start;
-        if (duration > MAX_DURATION) { sendJSON(res, 400, { error: 'المقطع طويل جدًا. الحد الأقصى 10 دقائق.' }); return; }
+        if (duration > MAX_DURATION) { sendJSON(res, 400, { error: 'المقطع طويل جدًا. الحد الأقصى 30 دقيقة.' }); return; }
         const id = crypto.randomBytes(8).toString('hex');
         const output = path.join(os.tmpdir(), 'mp3cut-' + id + '.mp3');
         try {
