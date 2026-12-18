@@ -432,11 +432,24 @@ function isYouTube(urlStr) {
   } catch (e) { return false; }
 }
 
-function downloadYouTube(urlStr, dest) {
+async function ensureYtDlp() {
+  let bin = '';
+  try { bin = require('youtube-dl-exec').constants.YOUTUBE_DL_PATH; } catch (e) {}
+  if (bin && fs.existsSync(bin)) return bin;
+  const local = path.join(os.tmpdir(), 'yt-dlp-bin');
+  if (fs.existsSync(local) && fs.statSync(local).size > 1000000) return local;
+  const res = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux');
+  if (!res.ok) throw new Error('أداة يوتيوب غير متاحة حاليًا.');
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(local, buf);
+  fs.chmodSync(local, 0o755);
+  return local;
+}
+
+async function downloadYouTube(urlStr, dest) {
+  const bin = await ensureYtDlp();
   return new Promise((resolve, reject) => {
-    let bin = 'yt-dlp';
-    try { bin = require('youtube-dl-exec').constants.YOUTUBE_DL_PATH; } catch (e) {}
-    const args = ['--no-playlist', '--no-warnings', '-f', 'bestaudio[ext=m4a]/bestaudio/best', '--max-filesize', '80M', '-o', dest, urlStr];
+    const args = ['--no-playlist', '--no-warnings', '--extractor-args', 'youtube:player_client=android,ios,tv,web', '-f', 'bestaudio[ext=m4a]/bestaudio/best', '--max-filesize', '80M', '-o', dest, urlStr];
     const p = spawn(bin, args);
     let err = '';
     const timer = setTimeout(() => { try { p.kill(); } catch (e) {} reject(new Error('انتهت مهلة جلب أغنية يوتيوب. جرّب مرة أخرى.')); }, 240000);
@@ -445,7 +458,7 @@ function downloadYouTube(urlStr, dest) {
     p.on('close', code => {
       clearTimeout(timer);
       if (code === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 0) resolve();
-      else reject(new Error('تعذّر جلب الأغنية من يوتيوب. قد يكون الفيديو محميًا أو خاصًا، جرّب رابطًا آخر.'));
+      else { console.error('yt-dlp failed:', err.slice(-500)); reject(new Error('تعذّر جلب الأغنية من يوتيوب. قد يكون الفيديو محميًا أو خاصًا، جرّب رابطًا آخر.')); }
     });
   });
 }
