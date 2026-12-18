@@ -65,8 +65,8 @@ const PAGE = `<!DOCTYPE html>
   <label>الخيار الأول: من رابط</label>
   <input id="url" dir="ltr" type="url" inputmode="url" placeholder="https://example.com/song.mp3">
   <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية من الرابط</button>
-  <label>الخيار الثاني: من ملفات الهاتف</label>
-  <input id="file" type="file" accept="audio/*,.mp3,.m4a,.ogg,.wav">
+  <label>الخيار الثاني: من ملفات الهاتف (صوت أو فيديو، حتى لو حجمه كبير)</label>
+  <input id="file" type="file" accept="audio/*,video/*,.mp3,.m4a,.ogg,.wav,.mp4,.webm,.mkv">
   <label>الخيار الثالث: من رابط يوتيوب</label>
   <input id="yturl" dir="ltr" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=...">
   <button class="ghost" id="ytBtn" type="button">▶️ جلب الأغنية من يوتيوب</button>
@@ -97,6 +97,7 @@ const PAGE = `<!DOCTYPE html>
   </select>
 
   <button id="cutBtn" type="button">احفظ</button>
+  <button class="ghost" id="shrinkBtn" type="button">🗜️ صغّر حجم الملف كله بدون قصّ</button>
   <div id="status"></div>
   <audio id="resultPlayer" controls style="display:none"></audio>
   <a class="dl" id="dl" download="clip.mp3">⬇️ تنزيل المقطع</a>
@@ -281,6 +282,11 @@ $('previewBtn').onclick = async () => {
       if (wj && wj.peaks) { peaks = wj.peaks; waveDim = null; if (wj.duration) dur = wj.duration; draw(); }
     }).catch(()=>{});
   } catch(e){ clearInterval(fetchTimer); $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
+};
+$('shrinkBtn').onclick = () => {
+  if(!dur){ $('status').className='err'; $('status').textContent='ارفع الملف أولًا من «الخيار الثاني».'; return; }
+  startSec = 0; endSec = dur; draw();
+  $('cutBtn').click();
 };
 $('cutBtn').onclick = async () => {
   const st=$('status');
@@ -717,7 +723,7 @@ const server = http.createServer(async (req, res) => {
       let total = 0;
       req.on('data', c => {
         total += c.length;
-        if (total > 80 * 1024 * 1024) { req.destroy(); out.destroy(); }
+        if (total > 250 * 1024 * 1024) { req.destroy(); out.destroy(); }
       });
       req.pipe(out);
       out.on('finish', () => {
