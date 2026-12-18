@@ -458,7 +458,7 @@ async function downloadYouTube(urlStr, dest) {
     p.on('close', code => {
       clearTimeout(timer);
       if (code === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 0) resolve();
-      else { console.error('yt-dlp failed:', err.slice(-500)); reject(new Error('تعذّر جلب الأغنية من يوتيوب. قد يكون الفيديو محميًا أو خاصًا، جرّب رابطًا آخر.')); }
+      else { console.error('yt-dlp failed:', err.slice(-500)); reject(new Error('يوتيوب يحظر خادم الموقع ويطلب تأكيدًا أنه ليس روبوتًا، فتعذّر جلب الأغنية منه. نزّل الأغنية على هاتفك وارفعها من «الخيار الثاني»، أو ضع رابط MP3 مباشرًا.')); }
     });
   });
 }
