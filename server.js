@@ -67,6 +67,9 @@ const PAGE = `<!DOCTYPE html>
   <button class="ghost" id="previewBtn" type="button">▶️ جلب الأغنية من الرابط</button>
   <label>الخيار الثاني: من ملفات الهاتف</label>
   <input id="file" type="file" accept="audio/*,.mp3,.m4a,.ogg,.wav">
+  <label>الخيار الثالث: من رابط يوتيوب</label>
+  <input id="yturl" dir="ltr" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=...">
+  <button class="ghost" id="ytBtn" type="button">▶️ جلب الأغنية من يوتيوب</button>
   <audio id="player" preload="metadata" style="display:none"></audio>
   <div id="timeline">
     <div class="wavewrap" id="track">
@@ -247,14 +250,23 @@ $('file').onchange = async () => {
     }
   } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر رفع الملف.'; }
 };
+$('ytBtn').onclick = () => {
+  const y = $('yturl').value.trim();
+  if(!y){ $('status').textContent='ضع رابط يوتيوب أولًا.'; $('status').className='err'; return; }
+  $('url').value = y;
+  $('previewBtn').click();
+};
 $('previewBtn').onclick = async () => {
   uploadId = '';
   const u = $('url').value.trim();
   if(!u){ $('status').textContent='ضع الرابط أولًا.'; $('status').className='err'; return; }
   $('status').className=''; $('status').textContent='جارٍ جلب الأغنية…';
+  const fetchT0 = Date.now();
+  const fetchTimer = setInterval(() => { $('status').textContent = 'جارٍ جلب الأغنية… ' + Math.round((Date.now() - fetchT0) / 1000) + ' ثانية'; }, 1000);
   dur = 0; peaks = [];
   try {
     const r = await fetch('/api/resolve?url=' + encodeURIComponent(u));
+    clearInterval(fetchTimer);
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || 'تعذّر جلب الأغنية.');
     player.src = '/api/audio?url=' + encodeURIComponent(u);
@@ -268,7 +280,7 @@ $('previewBtn').onclick = async () => {
     fetch('/api/waveform?url=' + encodeURIComponent(u)).then(x => x.json()).then(wj => {
       if (wj && wj.peaks) { peaks = wj.peaks; waveDim = null; if (wj.duration) dur = wj.duration; draw(); }
     }).catch(()=>{});
-  } catch(e){ $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
+  } catch(e){ clearInterval(fetchTimer); $('status').className='err'; $('status').textContent=e.message || 'تعذّر جلب الأغنية.'; }
 };
 $('cutBtn').onclick = async () => {
   const st=$('status');
@@ -413,8 +425,34 @@ async function downloadAudio(urlStr, dest) {
   });
 }
 
+function isYouTube(urlStr) {
+  try {
+    const h = new URL(urlStr).hostname.toLowerCase();
+    return h === 'youtu.be' || h.endsWith('youtube.com') || h.endsWith('youtube-nocookie.com');
+  } catch (e) { return false; }
+}
+
+function downloadYouTube(urlStr, dest) {
+  return new Promise((resolve, reject) => {
+    let bin = 'yt-dlp';
+    try { bin = require('youtube-dl-exec').constants.YOUTUBE_DL_PATH; } catch (e) {}
+    const args = ['--no-playlist', '--no-warnings', '-f', 'bestaudio[ext=m4a]/bestaudio/best', '--max-filesize', '80M', '-o', dest, urlStr];
+    const p = spawn(bin, args);
+    let err = '';
+    const timer = setTimeout(() => { try { p.kill(); } catch (e) {} reject(new Error('انتهت مهلة جلب أغنية يوتيوب. جرّب مرة أخرى.')); }, 240000);
+    p.stderr.on('data', d => { err += d.toString(); });
+    p.on('error', () => { clearTimeout(timer); reject(new Error('أداة يوتيوب غير متاحة حاليًا.')); });
+    p.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 0) resolve();
+      else reject(new Error('تعذّر جلب الأغنية من يوتيوب. قد يكون الفيديو محميًا أو خاصًا، جرّب رابطًا آخر.'));
+    });
+  });
+}
+
 const resolvedCache = new Map();
 async function resolveCached(urlStr) {
+  if (isYouTube(urlStr)) return new URL(urlStr);
   const hit = resolvedCache.get(urlStr);
   if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.audio;
   const audio = await resolveAudioURL(urlStr);
@@ -434,7 +472,8 @@ async function getCachedAudio(urlStr) {
   if (cacheInFlight.has(key)) return cacheInFlight.get(key);
   const job = (async () => {
     const tmp = file + '.part';
-    await downloadAudio(audioUrl, tmp);
+    if (isYouTube(urlStr)) await downloadYouTube(urlStr, tmp);
+    else await downloadAudio(audioUrl, tmp);
     fs.renameSync(tmp, file);
     return file;
   })();
@@ -509,7 +548,7 @@ async function probeDurationFast(audioUrl) {
 
 function probeDuration(audioUrl) {
   return new Promise(resolve => {
-    const p = spawn(FFMPEG, ['-hide_banner', '-i', audioUrl.href]);
+    const p = spawn(FFMPEG, ['-hide_banner', '-i', audioUrl.href || audioUrl]);
     let err = '';
     const timer = setTimeout(() => { try { p.kill(); } catch (e) {} resolve(0); }, 25000);
     p.stderr.on('data', d => { err += d.toString(); });
@@ -571,6 +610,12 @@ const server = http.createServer(async (req, res) => {
       const target = u.searchParams.get('url') || '';
       if (!target) { sendJSON(res, 400, { error: 'ضع الرابط أولًا.' }); return; }
       try {
+        if (isYouTube(target.trim())) {
+          const file = await getCachedAudio(target.trim());
+          const duration = await probeDuration(file);
+          sendJSON(res, 200, { audioUrl: target.trim(), duration });
+          return;
+        }
         const audio = await resolveCached(target.trim());
         await assertPublicURL(audio);
         getCachedAudio(target.trim()).catch(() => {});
@@ -586,6 +631,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const audio = await resolveCached(target.trim());
         await assertPublicURL(audio);
+        if (isYouTube(target.trim())) await getCachedAudio(target.trim());
         const key = crypto.createHash('sha1').update(audio.href).digest('hex');
         const cachedFile = path.join(os.tmpdir(), 'mp3cache-' + key + '.bin');
         let stat = null;
