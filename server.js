@@ -450,6 +450,11 @@ async function downloadYouTube(urlStr, dest) {
   const bin = await ensureYtDlp();
   return new Promise((resolve, reject) => {
     const args = ['--no-playlist', '--no-warnings', '--extractor-args', 'youtube:player_client=android,ios,tv,web', '-f', 'bestaudio[ext=m4a]/bestaudio/best', '--max-filesize', '80M', '-o', dest, urlStr];
+    if (process.env.YOUTUBE_COOKIES) {
+      const cookieFile = path.join(os.tmpdir(), 'yt-cookies.txt');
+      fs.writeFileSync(cookieFile, process.env.YOUTUBE_COOKIES, { mode: 0o600 });
+      args.unshift('--cookies', cookieFile);
+    }
     const p = spawn(bin, args);
     let err = '';
     const timer = setTimeout(() => { try { p.kill(); } catch (e) {} reject(new Error('انتهت مهلة جلب أغنية يوتيوب. جرّب مرة أخرى.')); }, 240000);
